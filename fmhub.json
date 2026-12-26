@@ -1,0 +1,8 @@
+{
+  "what": "Native VIBE FM organ: 29 additive pipe stops, three divisions, nine factory registrations, six rooms, optional audio inputs and a 16-step clockwork pulse that plays the real organ voices. Six pages on the 480 x 320 display cover sound, tone, room, pulse, input and save. GPL-3.0.",
+  "author": "GetWrekt1",
+  "kinds": ["synth"],
+  "image": "design/card.png",
+  "color": "#D8A448",
+  "sounds": "none"
+}
