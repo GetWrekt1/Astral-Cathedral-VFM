@@ -55,7 +55,7 @@ struct voice {
 };
 
 struct chiff {
-    uint8_t active, rank, stage;
+    uint8_t active, rank, stage, src;
     uint16_t t, dur;
     int32_t f_q15, damp_q15;
     int32_t low, band;
@@ -96,6 +96,7 @@ struct organ {
 
     int32_t scratch[BLOCK];
     int32_t div_l[NDIV][BLOCK], div_r[NDIV][BLOCK];
+    int32_t p_l[NDIV][BLOCK], p_r[NDIV][BLOCK];
     int32_t dry_l[BLOCK], dry_r[BLOCK], send[BLOCK];
 
     int32_t wind_cents_q8;
@@ -106,6 +107,7 @@ struct organ {
     int32_t swell_gain;
     int32_t swell_cur;
     int32_t swell_y[NDIV][2];
+    int32_t pswell_y[NDIV][2];
     int32_t tone[6];
     int32_t blow_l, blow_r, blow_env;
 
@@ -135,8 +137,9 @@ void organ_set_attack(struct organ *o, int pct);
 void organ_set_release(struct organ *o, int pct);
 void organ_set_tune(struct organ *o, int cents);
 void organ_note_on(struct organ *o, int note, int pedal);
+void organ_note_on_vel(struct organ *o, int note, int pedal, uint8_t vel);
 void organ_note_off(struct organ *o, int note);
-void organ_note_on_src(struct organ *o, int note, int pedal, uint8_t src, int32_t gain_q15);
+void organ_note_on_src(struct organ *o, int note, int pedal, uint8_t src, int32_t gain_q15, uint8_t vel);
 void organ_note_off_src(struct organ *o, int note, uint8_t src);
 void organ_all_off_src(struct organ *o, uint8_t src);
 void organ_all_off(struct organ *o);

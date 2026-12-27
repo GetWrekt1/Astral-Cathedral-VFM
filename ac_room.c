@@ -36,6 +36,16 @@ void room_clear(struct room *r)
     r->pre_w = 0;
     r->ap1_i = r->ap2_i = 0;
     r->prev_l = r->prev_r = 0;
+    dr_memset(r->ch_l, 0, sizeof r->ch_l);
+    dr_memset(r->ch_r, 0, sizeof r->ch_r);
+    r->ch_w = 0;
+    r->ch_ph = 0.0f;
+    dr_memset(r->shim_buf, 0, sizeof r->shim_buf);
+    r->shim_w = 0;
+    r->shim_lp = 0;
+    r->shim_env = 0;
+    r->shim_fb = 0;
+    r->shim_dirty = 0;
     for (int j = 0; j < ROOM_LINES; ++j) {
         r->pos[j] = 0;
         r->len[j] = LINE_LEN[j];
@@ -101,6 +111,9 @@ void room_init(struct room *r, int preset, int sample_rate)
     r->hp_k = room_lp_coef(160.0f, r->fs);
     r->ehp_k = room_lp_coef(90.0f, r->fs);
     r->aa_k = room_lp_coef(8000.0f, r->fs);
+    r->shim_k = room_lp_coef(3800.0f, r->half_fs);
+    r->shim_step = 32768 / ((int)(0.150f * (float)r->half_fs) + 1);
+    if (r->shim_step < 1) r->shim_step = 1;
     room_clear(r);
     room_build(r);
 
@@ -179,6 +192,11 @@ void room_render(struct room *r, const int32_t *send, int n, int32_t *wl, int32_
     /* 2. late network: decimate by two, run the FDN, interpolate back up */
     for (int i = 0; i < n; i += 2) {
         int32_t x = (din[i] + (i + 1 < n ? din[i + 1] : din[i])) >> 1;
+        if (r->shim_fb) {
+            x += r->shim_fb;
+            if (x > 32767) x = 32767;
+            if (x < -32768) x = -32768;
+        }
 
         /* two diffusers */
         int32_t d1 = r->ap1[r->ap1_i];
@@ -216,6 +234,56 @@ void room_render(struct room *r, const int32_t *send, int n, int32_t *wl, int32_
         int32_t l = (out[0] - out[3] + out[4] - out[7]) >> 1;
         int32_t rr = (out[1] - out[2] + out[5] - out[6]) >> 1;
 
+        /* ASTRAL-only octave-up shimmer: dual 2x read heads, triangle windows */
+        int want_shim = r->preset == ROOM_ASTRAL;
+        int32_t halo = 0;
+        if (want_shim || r->shim_env > 0) {
+            int32_t mono = (l + rr) >> 1;
+            r->shim_buf[r->shim_w] = mono;
+            r->shim_dirty = 1;
+            r->shim_w = (uint16_t)((r->shim_w + 1) & 8191u);
+            if (want_shim) {
+                r->shim_env += r->shim_step;
+                if (r->shim_env > 32768) r->shim_env = 32768;
+            } else {
+                r->shim_env -= r->shim_step;
+                if (r->shim_env < 0) r->shim_env = 0;
+            }
+            if (r->shim_env > 0) {
+                uint32_t ph = r->shim_w;
+                uint32_t idx_a = (ph * 2u) & 8191u;
+                uint32_t idx_b = (idx_a + 4096u) & 8191u;
+                int32_t tri_a = ph < 4096u ? (int32_t)(ph * 8u) : (int32_t)((8192u - ph) * 8u);
+                int32_t tri_b = 32768 - tri_a;
+                int64_t mixv = (int64_t)r->shim_buf[idx_a] * tri_a + (int64_t)r->shim_buf[idx_b] * tri_b;
+                int32_t raw = (int32_t)(mixv >> 15);
+                r->shim_lp += mul_q15(raw - r->shim_lp, r->shim_k);
+                int32_t shim_out = mul_q15(r->shim_lp, r->shim_env);
+                int32_t fb = shim_out >> 3;
+                if (fb > 12000) fb = 12000 + ((fb - 12000) >> 2);
+                if (fb < -12000) fb = -12000 + ((fb + 12000) >> 2);
+                r->shim_fb = fb;
+                halo = mul_q15(shim_out, 5193);
+                wl[i] += halo;
+                wr[i] += halo;
+                if (i + 1 < n) {
+                    wl[i + 1] += halo;
+                    wr[i + 1] += halo;
+                }
+            } else {
+                r->shim_fb = 0;
+                r->shim_lp = 0;
+            }
+        } else if (r->shim_dirty) {
+            dr_memset(r->shim_buf, 0, sizeof r->shim_buf);
+            r->shim_w = 0;
+            r->shim_lp = 0;
+            r->shim_fb = 0;
+            r->shim_dirty = 0;
+        } else {
+            r->shim_fb = 0;
+        }
+
         /* upsample: interpolate from the previous half-rate sample */
         wl[i] += r->prev_l + ((l - r->prev_l) >> 1);
         wr[i] += r->prev_r + ((rr - r->prev_r) >> 1);
@@ -227,10 +295,45 @@ void room_render(struct room *r, const int32_t *send, int n, int32_t *wl, int32_
         r->prev_r = rr;
     }
 
-    /* 3. wet gain */
+    /* 3. wet gain and slow stereo chorus on the wet output */
     int32_t w = r->wet;
+    float ch_rate = 0.29f / (float)r->fs;
+    float ms_s = (float)r->fs * 0.001f;
+    uint16_t chw = r->ch_w;
+    float chph = r->ch_ph;
     for (int i = 0; i < n; ++i) {
-        wl[i] = mul_q15(wl[i], w);
-        wr[i] = mul_q15(wr[i], w);
+        int32_t wwi = mul_q15(wl[i], w);
+        int32_t wri = mul_q15(wr[i], w);
+        r->ch_l[chw] = wwi;
+        r->ch_r[chw] = wri;
+        float s_l = vd_sin(chph);
+        float s_r = vd_sin(chph + 0.25f);
+        float d_l = (10.0f + 2.5f * s_l) * ms_s;
+        float d_r = (10.0f + 2.5f * s_r) * ms_s;
+        if (d_l > 2040.0f) d_l = 2040.0f;
+        if (d_r > 2040.0f) d_r = 2040.0f;
+        if (d_l < 1.0f) d_l = 1.0f;
+        if (d_r < 1.0f) d_r = 1.0f;
+        float pos_l = (float)chw - d_l;
+        if (pos_l < 0.0f) pos_l += 2048.0f;
+        float pos_r = (float)chw - d_r;
+        if (pos_r < 0.0f) pos_r += 2048.0f;
+        int il = (int)pos_l;
+        float fl = pos_l - (float)il;
+        int il0 = il & 2047, il1 = (il0 + 1) & 2047;
+        int ir = (int)pos_r;
+        float fr = pos_r - (float)ir;
+        int ir0 = ir & 2047, ir1 = (ir0 + 1) & 2047;
+        int32_t a_l = r->ch_l[il0], b_l = r->ch_l[il1];
+        int32_t a_r = r->ch_r[ir0], b_r = r->ch_r[ir1];
+        int32_t ch_out_l = (int32_t)((float)a_l + (float)(b_l - a_l) * fl);
+        int32_t ch_out_r = (int32_t)((float)a_r + (float)(b_r - a_r) * fr);
+        chw = (uint16_t)((chw + 1u) & 2047u);
+        chph += ch_rate;
+        if (chph >= 1.0f) chph -= 1.0f;
+        wl[i] = (wwi * 3 + ch_out_l) >> 2;
+        wr[i] = (wri * 3 + ch_out_r) >> 2;
     }
+    r->ch_w = chw;
+    r->ch_ph = chph;
 }

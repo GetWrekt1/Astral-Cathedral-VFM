@@ -228,7 +228,7 @@ static struct pipe *alloc_pipe(struct voice *v)
     return p;
 }
 
-static void init_pipe(struct organ *o, struct voice *v, struct rank *r, int ri, int pitch)
+static void init_pipe(struct organ *o, struct voice *v, struct rank *r, int ri, int pitch, int atk_vel)
 {
     if (r->stop->pipes > 1) {
         while (pitch > (int)v->note + 24 && pitch > 24) pitch -= 12;
@@ -279,6 +279,7 @@ static void init_pipe(struct organ *o, struct voice *v, struct rank *r, int ri, 
     level = mul_q15(level, v->gain_q15);
     int atk0 = (int)r->attack_ms * (85 + (int)(rng_next(&o->rng) % 31)) / 100;
     atk0 = atk0 * o->attack_scale / 100;
+    atk0 = atk0 * atk_vel / 100;
     if (atk0 < 2) atk0 = 2;
 
     for (int k = 1; k <= npart; ++k) {
@@ -308,7 +309,7 @@ static struct chiff *alloc_chiff(struct organ *o)
     return 0;
 }
 
-static void init_chiff(struct organ *o, struct rank *r, int ri, int pitch, int level)
+static void init_chiff(struct organ *o, struct rank *r, int ri, int pitch, int level, int chiff_vel, uint8_t src)
 {
     if (!r->chiff) return;
     struct chiff *c = alloc_chiff(o);
@@ -326,17 +327,26 @@ static void init_chiff(struct organ *o, struct rank *r, int ri, int pitch, int l
     c->damp_q15 = 19000;
     c->active = 1;
     c->rank = (uint8_t)ri;
+    c->src = src;
     c->dur = (uint16_t)(o->fs / 14);        /* ~70 ms: a spit, not a hiss */
     c->stage = 0;
     c->env = 0;
     c->env_inc = 32768 / (o->fs / 200);     /* 5 ms rise */
     c->env_dec = ac_exp2_q15_neg(5.0f / (float)c->dur);
-    c->gain = (level * r->chiff * 40 * o->chiff_scale) / 1000000;
+    int32_t g = (level * r->chiff * 40 * o->chiff_scale) / 1000000;
+    g = g * chiff_vel / 100;
+    if (g > 32767) g = 32767;
+    c->gain = g;
 }
 
 void organ_note_on(struct organ *o, int note, int pedal)
 {
-    organ_note_on_src(o, note, pedal, 0, 32768);
+    organ_note_on_src(o, note, pedal, 0, 32768, 100);
+}
+
+void organ_note_on_vel(struct organ *o, int note, int pedal, uint8_t vel)
+{
+    organ_note_on_src(o, note, pedal, 0, 32768, vel);
 }
 
 static int pulse_rank_allowed(int mode, int profile)
@@ -351,9 +361,17 @@ static int pulse_rank_allowed(int mode, int profile)
     return 1;
 }
 
-void organ_note_on_src(struct organ *o, int note, int pedal, uint8_t src, int32_t gain_q15)
+void organ_note_on_src(struct organ *o, int note, int pedal, uint8_t src, int32_t gain_q15, uint8_t vel)
 {
     if (note < 0 || note > 127) return;
+    if (vel < 1) vel = 100;
+    if (vel > 127) vel = 127;
+    int atk_vel = 118 - ((int)vel * 36) / 127;
+    int chiff_vel = 70 + ((int)vel * 60) / 127;
+    if (src == 1) {
+        atk_vel = 55;
+        chiff_vel = 125;
+    }
     int pulse_start = MAXVOICE - 4;
     int vstart = src == 0 ? 0 : pulse_start;
     int vend = src == 0 ? pulse_start : MAXVOICE;
@@ -432,12 +450,12 @@ void organ_note_on_src(struct organ *o, int note, int pedal, uint8_t src, int32_
         if (src == 1 && filter_mode && !allow_all && !pulse_rank_allowed(filter_mode, r->profile)) continue;
         if (v->npipes >= MAXPIPE) { ++shed; continue; }
         int base = note + r->footage;
-        init_pipe(o, v, r, ri, base);
-        if (man16) init_pipe(o, v, r, ri, base - 12);
-        if (man4) init_pipe(o, v, r, ri, base + 12);
+        init_pipe(o, v, r, ri, base, atk_vel);
+        if (man16) init_pipe(o, v, r, ri, base - 12, atk_vel);
+        if (man4) init_pipe(o, v, r, ri, base + 12, atk_vel);
         if (chiff_left > 0 && r->chiff) {
             int32_t cl = mul_q15(mul_q15(r->gain_q15, o->reg_trim_q15), v->gain_q15);
-            init_chiff(o, r, ri, base, mul_q15(cl, PIPE_RMS_Q15));
+            init_chiff(o, r, ri, base, mul_q15(cl, PIPE_RMS_Q15), chiff_vel, src);
             --chiff_left;
         }
     }
@@ -455,6 +473,7 @@ static void release_voice(struct organ *o, struct voice *v)
         if (!p->live) continue;
         int rel = (int)o->rank[p->rank].release_ms;
         rel = rel * o->release_scale / 100;
+        if (v->src == 1) rel = rel * 65 / 100;
         if (rel < 5) rel = 5;
         if (rel > 200) rel = 200;
         for (int k = 0; k < p->npart; ++k) {
@@ -548,11 +567,13 @@ static void render_pipe(struct organ *o, struct pipe *p, int32_t *mono, int n)
     }
 }
 
-static void render_chiff(struct organ *o, int ri, int32_t *dl, int32_t *dr, int32_t gl, int32_t gr, int n)
+static void render_chiff(struct organ *o, int ri, int div, int32_t gl, int32_t gr, int n)
 {
     for (int ci = 0; ci < MAXCHIFF; ++ci) {
         struct chiff *c = &o->chiff[ci];
         if (!c->active || c->rank != ri) continue;
+        int32_t *dl = c->src == 1 ? o->p_l[div] : o->div_l[div];
+        int32_t *dr = c->src == 1 ? o->p_r[div] : o->div_r[div];
         int32_t low = c->low, band = c->band, env = c->env;
         for (int i = 0; i < n; ++i) {
             int32_t x = rng_noise(&o->rng);
@@ -584,6 +605,8 @@ void organ_render(struct organ *o, int32_t *dry_l, int32_t *dry_r, int32_t *send
     for (int d = 0; d < NDIV; ++d) {
         dr_memset(o->div_l[d], 0, sizeof(int32_t) * (unsigned)n);
         dr_memset(o->div_r[d], 0, sizeof(int32_t) * (unsigned)n);
+        dr_memset(o->p_l[d], 0, sizeof(int32_t) * (unsigned)n);
+        dr_memset(o->p_r[d], 0, sizeof(int32_t) * (unsigned)n);
     }
 
     uint32_t np = 0, npt = 0;
@@ -611,11 +634,11 @@ void organ_render(struct organ *o, int32_t *dry_l, int32_t *dry_r, int32_t *send
     for (int ri = 0; ri < o->nranks; ++ri) {
         struct rank *r = &o->rank[ri];
         if (!r->active) continue;
-        int32_t *dl = o->div_l[r->div];
-        int32_t *dr = o->div_r[r->div];
         for (int vi = 0; vi < MAXVOICE; ++vi) {
             struct voice *v = &o->voice[vi];
             if (!v->active) continue;
+            int32_t *dl = v->src == 1 ? o->p_l[r->div] : o->div_l[r->div];
+            int32_t *dr = v->src == 1 ? o->p_r[r->div] : o->div_r[r->div];
             for (int pi = 0; pi < v->npipes; ++pi) {
                 struct pipe *p = &v->pipe[pi];
                 if (p->rank != ri || !p->live) continue;
@@ -633,7 +656,7 @@ void organ_render(struct organ *o, int32_t *dry_l, int32_t *dry_r, int32_t *send
             }
         }
         int32_t gl = o->pan_l[r->pan + 64], gr = o->pan_r[r->pan + 64];
-        render_chiff(o, ri, dl, dr, gl, gr, n);
+        render_chiff(o, ri, r->div, gl, gr, n);
     }
 
     for (int d = 0; d < NDIV; ++d) {
@@ -648,25 +671,37 @@ void organ_render(struct organ *o, int32_t *dry_l, int32_t *dry_r, int32_t *send
             if (lp > 32768) lp = 32768;
         }
         int32_t snd = d == DIV_GREAT ? SEND_GREAT : d == DIV_SWELL ? SEND_SWELL : SEND_PEDAL;
+        int32_t psnd = (snd * 45) / 100;
         int32_t yl = o->swell_y[d][0], yr = o->swell_y[d][1];
+        int32_t pyl = o->pswell_y[d][0], pyr = o->pswell_y[d][1];
         int32_t sc = o->swell_cur;
         const int32_t *bl = o->div_l[d], *br = o->div_r[d];
+        const int32_t *pbl = o->p_l[d], *pbr = o->p_r[d];
         for (int i = 0; i < n; ++i) {
             int32_t x = mul_q15(bl[i], tg);
             int32_t y = mul_q15(br[i], tg);
+            int32_t px = mul_q15(pbl[i], tg);
+            int32_t py = mul_q15(pbr[i], tg);
             if (d == DIV_SWELL) {
                 yl += mul_q15(x - yl, lp);
                 x = mul_q15(yl, sc);
                 yr += mul_q15(y - yr, lp);
                 y = mul_q15(yr, sc);
+                pyl += mul_q15(px - pyl, lp);
+                px = mul_q15(pyl, sc);
+                pyr += mul_q15(py - pyr, lp);
+                py = mul_q15(pyr, sc);
                 sc += (o->swell_gain - sc) >> 5;
             }
-            dry_l[i] += x;
-            dry_r[i] += y;
+            dry_l[i] += x + px;
+            dry_r[i] += y + py;
             send[i] += mul_q15((x + y) >> 1, snd);
+            send[i] += mul_q15((px + py) >> 1, psnd);
         }
         o->swell_y[d][0] = yl;
         o->swell_y[d][1] = yr;
+        o->pswell_y[d][0] = pyl;
+        o->pswell_y[d][1] = pyr;
         if (d == DIV_SWELL) o->swell_cur = sc;
         o->trem_ph[d] += o->trem_inc;
     }

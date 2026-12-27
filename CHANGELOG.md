@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.2 (2026-12-27)
+
+- MIDI note velocity now shapes pipe attack speed and chiff burst only; sustain level stays even.
+- Pulse voices use shorter attack and release envelopes, a stronger chiff and a 45 percent room send.
+- Strong player and pulse note-ons now duck the wet room return, scaled by Room Mix and room size.
+- Added a slow stereo chorus on the wet room return.
+- Added an octave-up shimmer in the ASTRAL room only, with a smooth fade when leaving the room.
+- Bass below 115 Hz is summed to mono on the output.
+- Replaced the hard limiter curve with a gentle bus compressor and warm saturation, with NaN flush and final clamp.
+- Header pipe facade flashes briefly on strong player and pulse hits.
+
 ## 0.5.1 (2026-12-26)
 
 - Cleaned source headers and comments.

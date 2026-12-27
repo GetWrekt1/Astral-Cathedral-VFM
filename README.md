@@ -3,7 +3,7 @@
 Native VIBE FM firmware for the VIBE Box Challenge.
 
 - Firmware id: `astral-cathedral`
-- Version: 0.5.1
+- Version: 0.5.2
 - Author: GetWrekt1
 - Licence: GPL-3.0
 
@@ -19,6 +19,16 @@ ASTRAL CATHEDRAL is a 29-stop additive pipe organ with three divisions (Great, S
 6. Press PLAY on PULSE to run the clockwork pulse at the internal tempo. When the host sends transport, the pulse follows host tempo and beat instead.
 7. Press IN ON on INPUT only when audio inputs are wanted. Inputs are off on every start and load.
 8. Select a user slot on SAVE and press F2 to store it. The current state also autosaves to `current.cfg`.
+
+## Sound
+
+- MIDI note velocity changes pipe attack speed and the chiff burst. Sustain loudness stays even across the keyboard.
+- Pulse steps use shorter attack and release times and a stronger chiff, and feed 45 percent of their sound to the room so they sit forward of held chords.
+- Strong player and pulse note-ons briefly duck the wet room return. Depth follows Room Mix and room size.
+- The wet room return passes a slow stereo chorus.
+- The ASTRAL room adds a quiet octave-up shimmer that fades out when another room is selected. The other five rooms have no shimmer.
+- Bass below 115 Hz is summed to mono on the output.
+- The master output uses a gentle bus compressor, smooth saturation and a final safety clamp.
 
 ## Console
 
@@ -110,6 +120,8 @@ python tools/emulator.py
 ```
 
 The build writes `build/astral-cathedral.wasm`, `.json`, `.png` and `.zip`. The zip contains the wasm, manifest card and icon at the archive root, ready to drop onto the VIBE FM VST window.
+
+Tested in the VIBE FM browser emulator and VIBE FM VST 0.9.1 at 44.1, 48 and 96 kHz.
 
 ## Licence
 

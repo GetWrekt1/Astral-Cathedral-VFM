@@ -12,7 +12,7 @@ VIBE_PARALLEL_AUDIO
 
 /* Optional second-screen stage: shown above the device by hosts that support it. All controls stay on the display. */
 #define AC_STAGE 0
-#define AC_VERSION "0.5.1"
+#define AC_VERSION "0.5.2"
 
 /* ---- pages, modals ----------------------------------------------------------------------------------------- */
 enum { PG_SOUND = 0, PG_TONE, PG_ROOM, PG_PULSE, PG_INPUT, PG_SAVE, PG_COUNT };
@@ -100,6 +100,12 @@ static int32_t wet_l[BLOCK], wet_r[BLOCK], send_mix[BLOCK];
 static float ring_l[BLOCK], ring_r[BLOCK];
 static int ring_pos = BLOCK, ring_len = BLOCK;
 static int32_t dc_l, dc_r;
+
+static float wet_duck_env = 0.0f, wet_duck_atk = 0.0f, wet_duck_rel = 0.0f;
+static int wet_duck_hold = 0;
+static int note_duck_trig = 0;
+static float glue_env = 0.0f, glue_atk = 0.0f, glue_rel = 0.0f;
+static float sub_lp_l = 0.0f, sub_lp_r = 0.0f, sub_k = 0.0f;
 
 static int last_swell = -1, last_chiff = -1, last_wind = -1, last_trem = -1;
 static int last_brill = -1, last_attack = -1, last_release = -1, last_tune = -9999;
@@ -216,7 +222,7 @@ static int plate_drag_moved;
 static int plate_drag_undo;
 
 #define QN 64
-static struct { uint8_t note, on; } nq[QN];
+static struct { uint8_t note, on, vel; } nq[QN];
 static volatile uint32_t nqw, nqr;
 
 static const char *const HELP_SOUND[] = {
@@ -493,23 +499,17 @@ static void apply_preset(int idx)
 }
 
 /* ---- note queue and engine block --------------------------------------------------------------------------- */
-static void queue_note(int note, int on)
+static void queue_note(int note, int on, int vel)
 {
     uint32_t w = nqw;
     if (w - nqr >= QN) return;
+    if (vel < 1) vel = 1;
+    if (vel > 127) vel = 127;
     nq[w % QN].note = (uint8_t)note;
     nq[w % QN].on = (uint8_t)(on ? 1 : 0);
+    nq[w % QN].vel = (uint8_t)vel;
     VIBE_RELEASE();
     nqw = w + 1;
-}
-
-static inline int32_t softclip_i32(int32_t x)
-{
-    if (x > 24000) x = 24000 + (x - 24000) / 8;
-    if (x < -24000) x = -24000 + (x + 24000) / 8;
-    if (x > 32767) x = 32767;
-    if (x < -32768) x = -32768;
-    return x;
 }
 
 static void apply_value_changes(void)
@@ -595,14 +595,17 @@ static void render_engine_block(void)
     for (int s = 0; s < 8; ++s) patbuf[s] = (uint8_t)((lo >> (4 * s)) & 15);
     for (int s = 8; s < 16; ++s) patbuf[s] = (uint8_t)((hi >> (4 * (s - 8))) & 15);
     struct pulse_ev pev[16];
+    int duck_trig = note_duck_trig;
+    note_duck_trig = 0;
     int nev = pulse_step_block(&pulse, BLOCK, patbuf, tempo, host_has, host_playing, host_beat, host_bpm, pulse_internal_on, pulse_swing, pev, 16);
     for (int e = 0; e < nev; ++e) {
         if (pev[e].note < 0) continue;
         if (pev[e].on) {
+            if (pev[e].accent >= 96 || pev[e].pedal) duck_trig = 1;
             int32_t g = (int32_t)(pulse_level * ((float)pev[e].accent / 127.0f) * 32768.0f);
             if (g < 1) g = 1;
             if (g > 32768) g = 32768;
-            organ_note_on_src(&org, pev[e].note, pev[e].pedal, 1, g);
+            organ_note_on_src(&org, pev[e].note, pev[e].pedal, 1, g, 100);
         } else {
             organ_note_off_src(&org, pev[e].note, 1);
         }
@@ -648,22 +651,58 @@ static void render_engine_block(void)
     }
     room_render(&rm, send_mix, BLOCK, wet_l, wet_r);
 
-    float gain = last_master / 32768.0f;
+    if (duck_trig) wet_duck_hold = (int)(0.012f * ui_sr + 0.5f);
+    static const float duck_depth[6] = {0.40f, 0.36f, 0.30f, 0.16f, 0.16f, 0.40f};
+    int sp_i = pgeti(P_SPACE);
+    if (sp_i < 0 || sp_i >= 6) sp_i = 0;
+    float mix01 = vibe_param_get(P_ROOM_MIX) / 127.0f;
+    if (mix01 < 0.0f) mix01 = 0.0f;
+    if (mix01 > 1.0f) mix01 = 1.0f;
+    float duck_max = duck_depth[sp_i];
+
     float peak_l = 0.0f, peak_r = 0.0f;
     for (int i = 0; i < BLOCK; ++i) {
         int32_t wi_l = (int32_t)(wind_l[i] * 32768.0f);
         int32_t wi_r = (int32_t)(wind_r[i] * 32768.0f);
-        int32_t inl = org.dry_l[i] + wet_l[i] + wi_l;
-        int32_t inr = org.dry_r[i] + wet_r[i] + wi_r;
+        int target_on = wet_duck_hold > 0;
+        if (wet_duck_hold > 0) wet_duck_hold--;
+        if (target_on) wet_duck_env = 1.0f + (wet_duck_env - 1.0f) * wet_duck_atk;
+        else wet_duck_env *= wet_duck_rel;
+        float wet_gain = 1.0f - wet_duck_env * duck_max * mix01;
+        if (wet_gain < 0.50f) wet_gain = 0.50f;
+        if (wet_gain > 1.0f) wet_gain = 1.0f;
+        int32_t inl = org.dry_l[i] + (int32_t)((float)wet_l[i] * wet_gain) + wi_l;
+        int32_t inr = org.dry_r[i] + (int32_t)((float)wet_r[i] * wet_gain) + wi_r;
         dc_l += (inl - dc_l + 128) >> 8;
         dc_r += (inr - dc_r + 128) >> 8;
-        int32_t l = softclip_i32(inl - dc_l);
-        int32_t r = softclip_i32(inr - dc_r);
-        float fl = (float)l * gain, fr = (float)r * gain;
-        if (fl < -1.0f) fl = -1.0f; if (fl > 1.0f) fl = 1.0f;
-        if (fr < -1.0f) fr = -1.0f; if (fr > 1.0f) fr = 1.0f;
+        float xl = (float)(inl - dc_l) * (1.0f / 32768.0f);
+        float xr = (float)(inr - dc_r) * (1.0f / 32768.0f);
+        float mid = 0.5f * (xl + xr);
+        float side_l = xl - mid;
+        float side_r = xr - mid;
+        sub_lp_l += (side_l - sub_lp_l) * sub_k;
+        sub_lp_r += (side_r - sub_lp_r) * sub_k;
+        xl = mid + (side_l - sub_lp_l);
+        xr = mid + (side_r - sub_lp_r);
+        float apk = vd_absf(xl) > vd_absf(xr) ? vd_absf(xl) : vd_absf(xr);
+        if (apk > glue_env) glue_env = apk + (glue_env - apk) * glue_atk;
+        else glue_env = apk + (glue_env - apk) * glue_rel;
+        float gr = 1.0f;
+        if (glue_env > 0.38f) {
+            float over = glue_env - 0.38f;
+            float target = 0.38f + over * 0.45f;
+            gr = target / glue_env;
+        }
+        float fl = vd_tanh(xl * gr * 1.18f) * last_master;
+        float fr = vd_tanh(xr * gr * 1.18f) * last_master;
+        if (!(fl == fl)) fl = 0.0f;
+        if (!(fr == fr)) fr = 0.0f;
+        if (fl < -1.0f) fl = -1.0f;
+        if (fl > 1.0f) fl = 1.0f;
+        if (fr < -1.0f) fr = -1.0f;
+        if (fr > 1.0f) fr = 1.0f;
         ring_l[i] = fl; ring_r[i] = fr;
-        float al = fl < 0 ? -fl : fl, ar = fr < 0 ? -fr : fr;
+        float al = vd_absf(fl), ar = vd_absf(fr);
         if (al > peak_l) peak_l = al;
         if (ar > peak_r) peak_r = ar;
     }
@@ -680,8 +719,13 @@ static void consume_notes(void)
     VIBE_ACQUIRE();
     for (uint32_t k = nqr; k != w; ++k) {
         int note = nq[k % QN].note;
-        if (nq[k % QN].on) organ_note_on(&org, note, audio_pedal_only || (audio_has_pedal && note < 48));
-        else organ_note_off(&org, note);
+        uint8_t vel = nq[k % QN].vel;
+        if (nq[k % QN].on) {
+            if (vel >= 96) note_duck_trig = 1;
+            organ_note_on_vel(&org, note, audio_pedal_only || (audio_has_pedal && note < 48), vel);
+        } else {
+            organ_note_off(&org, note);
+        }
     }
     VIBE_RELEASE();
     nqr = w;
@@ -1083,6 +1127,20 @@ void vibe_on_init(float sample_rate)
     vibe_param_help(P_MASTER, "Output level");
     vf_mode(VF_ON_HOLD);
     vf_clicks(1);
+    {
+        float sr = ui_sr;
+        wet_duck_atk = vd_coef(0.006f, sr);
+        wet_duck_rel = vd_coef(0.22f, sr);
+        wet_duck_env = 0.0f;
+        wet_duck_hold = 0;
+        note_duck_trig = 0;
+        glue_atk = vd_coef(0.020f, sr);
+        glue_rel = vd_coef(0.160f, sr);
+        glue_env = 0.0f;
+        sub_k = 1.0f - vd_exp2(-6.2831853f * 115.0f / sr * 1.442695f);
+        sub_lp_l = 0.0f;
+        sub_lp_r = 0.0f;
+    }
     intro_done = 0;
     intro_frames = 0;
     sustain_on = 0;
@@ -1132,7 +1190,7 @@ static void set_sustain(int on)
     if (!sustain_on) return;
     sustain_on = 0;
     for (int n = 0; n < 128; ++n) {
-        if (sustained_note[n]) { sustained_note[n] = 0; queue_note(n, 0); }
+        if (sustained_note[n]) { sustained_note[n] = 0; queue_note(n, 0, 100); }
     }
 }
 
@@ -1233,9 +1291,14 @@ void vibe_on_event(const vibe_event *e)
 #endif
     if (e->type == VIBE_EV_NOTE) {
         int note = e->id & 127;
-        if (e->down) { sustained_note[note] = 0; queue_note(note, 1); }
-        else if (sustain_on) sustained_note[note] = 1;
-        else queue_note(note, 0);
+        if (e->down) {
+            int vel = (int)(e->value * 127.0f + 0.5f);
+            if (vel < 1) vel = 100;
+            if (vel > 127) vel = 127;
+            sustained_note[note] = 0;
+            queue_note(note, 1, vel);
+        } else if (sustain_on) sustained_note[note] = 1;
+        else queue_note(note, 0, 100);
         return;
     }
     if (e->type == VIBE_EV_PEDAL) {
@@ -2129,14 +2192,32 @@ void vibe_on_draw(uint16_t *fb)
         vg_text(REGISTRATIONS[cur_preset].name, 10, 17, VG_BIG, C_IVORY, VG_LEFT);
     }
     {
+        static float hdr_pk_l = 0.0f, hdr_pk_r = 0.0f;
+        static int hdr_last_step = -1, pulse_flash = 0;
+        float pk_l = ui_peak_l, pk_r = ui_peak_r;
+        hdr_pk_l = pk_l > hdr_pk_l ? pk_l : hdr_pk_l * 0.80f;
+        hdr_pk_r = pk_r > hdr_pk_r ? pk_r : hdr_pk_r * 0.80f;
+        float hdr_pk = hdr_pk_l > hdr_pk_r ? hdr_pk_l : hdr_pk_r;
+        int cur_step = ui_step;
+        if (cur_step != hdr_last_step) {
+            hdr_last_step = cur_step;
+            if (running && cur_step >= 0 && cur_step < PULSE_STEPS) {
+                int pat_i = pgeti(P_PATTERN);
+                if (pat_i < 0) pat_i = 0;
+                if (pat_i >= PULSE_PATTERNS) pat_i = PULSE_PATTERNS - 1;
+                uint32_t word = cur_step < 8 ? pat_lo[pat_i] : pat_hi[pat_i];
+                if (((word >> (4 * (cur_step & 7))) & 15u) != 0) pulse_flash = 6;
+            }
+        }
+        int strong = (hdr_pk > 0.25f) || (pulse_flash > 0);
+        if (pulse_flash > 0) pulse_flash--;
         uint32_t pmask = ui_pipe_mask;
-        float pl = ui_peak_l, pr = ui_peak_r;
         for (int i = 0; i < 16; ++i) {
             int x = 282 + i * 8;
             int dist = 2 * i - 15; if (dist < 0) dist = -dist;
             int hgt = 8 + ((15 - dist) * 18) / 14;
-            float chp = i < 8 ? pl : pr;
-            hgt += (int)(chp * 5.0f);
+            float chp = i < 8 ? hdr_pk_l : hdr_pk_r;
+            hgt += (int)(chp * 5.0f) + (strong ? 2 : 0);
             if (hgt > 35) hgt = 35;
             int top = 38 - hgt;
             int active = ((pmask >> i) & 1u) ? 1 : 0;
@@ -2144,8 +2225,8 @@ void vibe_on_draw(uint16_t *fb)
             vg_round(x, top, 6, hgt, 2, active ? glow : C_PANEL2);
             vg_frame(x, top, 6, hgt, 1, active ? C_AMBER : C_RULE);
             if (active) {
-                vg_rect(x + 2, top + 2, 2, hgt - 4, C_IVORY);
-                vg_circle((float)(x + 3), (float)top, 4.0f, glow);
+                vg_rect(x + 2, top + 2, strong ? 3 : 2, hgt - 4, C_IVORY);
+                vg_circle((float)(x + 3), (float)top, strong ? 5.0f : 4.0f, strong ? C_IVORY : glow);
             } else {
                 vg_rect(x + 2, top + 3, 2, 3, C_RULE);
             }

@@ -75,6 +75,21 @@ struct room {
     int32_t hp_state, hp_k;       /* late send 160 Hz high-pass */
     int32_t aa_state, aa_k;       /* anti-alias low-pass before decimation */
     int32_t ehp_state[ROOM_TAPS], ehp_k;
+
+    /* slow stereo chorus on the wet output */
+    int32_t ch_l[2048], ch_r[2048];
+    uint16_t ch_w;
+    float ch_ph;
+
+    /* ASTRAL-only octave-up shimmer */
+    int32_t shim_buf[8192];
+    uint16_t shim_w;
+    int32_t shim_lp;
+    int32_t shim_k;               /* 3.8 kHz 1-pole LPF coefficient, Q15 */
+    int32_t shim_env;             /* Q15, fades with room preset */
+    int32_t shim_step;            /* Q15 per half-rate sample, about 150 ms */
+    int32_t shim_fb;              /* -18 dB feedback sample for the next pair */
+    uint8_t shim_dirty;
 };
 
 void room_init(struct room *r, int preset, int sample_rate);
