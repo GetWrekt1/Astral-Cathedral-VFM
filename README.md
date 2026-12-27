@@ -9,6 +9,8 @@ Native VIBE FM firmware for the VIBE Box Challenge.
 
 ASTRAL CATHEDRAL is a 29-stop additive pipe organ with three divisions (Great, Swell, Pedal), nine factory registrations, six rooms, optional audio inputs and a 16-step clockwork pulse. The pulse has no separate synth. It triggers the same additive organ voices as the keyboard, through the current stops, couplers, registration and room.
 
+Demo video: [design/demo.mp4](design/demo.mp4)
+
 ## Quick Start
 
 1. Obtain `build/astral-cathedral.zip` from the build step below or from the release page.
